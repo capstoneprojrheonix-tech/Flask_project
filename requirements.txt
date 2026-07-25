@@ -1,10 +1,9 @@
-fastapi
-uvicorn[standard]
-python-multipart
-langchain
-langchain-google-genai
-langchain-community
-faiss-cpu
+flask
+flask-cors
+gunicorn
+openai
+pypdf
 pandas
+numpy
 python-dotenv
-pydantic
+requests
