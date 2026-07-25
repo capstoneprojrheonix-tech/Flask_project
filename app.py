@@ -1,95 +1,101 @@
 """
-SALINGO Translation Service (FastAPI)
--------------------------------------
-Run with:
-    uvicorn main:app --host 0.0.0.0 --port 8000
+SALINGO Translation Service (Flask + OpenAI)
+---------------------------------------------
+Run locally:
+    flask --app main run --host 0.0.0.0 --port 8000
 
-This service is meant to run on its own host/server. languageManagement.php
-(via ai_bridge.php) and the test website both call this over HTTP instead
-of calling Gemini directly.
+Run in production:
+    gunicorn -w 2 -b 0.0.0.0:8000 main:app
+
+This service runs on its own host/server. languageManagement.php
+(via ai_bridge.php) and the test website both call this over HTTP.
 """
 
 import shutil
 import tempfile
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from flask import Flask, request, jsonify
+from flask_cors import CORS
 
 import translation_agent as agent
 
-app = FastAPI(title="SALINGO Translation Service")
+app = Flask(__name__)
 
 # Allow the PHP server and the test website (different hosts) to call this.
 # Lock this down to your actual domains in production.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+CORS(app, resources={r"/*": {"origins": "*"}})
 
-
-class TranslateRequest(BaseModel):
-    text: str
-    language: str
-    direction: str = "to_english"  # "to_english" or "from_english"
+ALLOWED_EXTENSIONS = {".csv", ".pdf"}
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return jsonify({"status": "ok"})
 
 
 @app.get("/languages")
 def languages():
-    return {"trained_languages": agent.list_trained_languages()}
+    return jsonify({"trained_languages": agent.list_trained_languages()})
 
 
 @app.post("/translate")
-def translate(req: TranslateRequest):
-    if req.direction not in ("to_english", "from_english"):
-        raise HTTPException(400, "direction must be 'to_english' or 'from_english'")
-    if not req.text.strip():
-        raise HTTPException(400, "text is empty")
+def translate():
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+    language = (data.get("language") or "").strip()
+    direction = data.get("direction", "to_english")
 
-    if not agent.language_is_trained(req.language):
-        # Still allow translation (Gemini's own knowledge), just flag it.
-        pass
+    if direction not in ("to_english", "from_english"):
+        return jsonify({"detail": "direction must be 'to_english' or 'from_english'"}), 400
+    if not text:
+        return jsonify({"detail": "text is empty"}), 400
+    if not language:
+        return jsonify({"detail": "language is empty"}), 400
 
     try:
-        result = agent.translate_text(req.text, req.language, req.direction)
+        result = agent.translate_text(text, language, direction)
     except Exception as e:
-        raise HTTPException(500, f"Translation failed: {e}")
+        return jsonify({"detail": f"Translation failed: {e}"}), 500
 
-    return result
+    return jsonify(result)
 
 
 @app.post("/train")
-def train(language: str = Form(...), file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".csv"):
-        raise HTTPException(400, "Only .csv files are supported")
+def train():
+    language = request.form.get("language", "").strip()
+    file = request.files.get("file")
+
+    if not language:
+        return jsonify({"detail": "language is required"}), 400
+    if not file or not file.filename:
+        return jsonify({"detail": "file is required"}), 400
+
+    ext = Path(file.filename).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return jsonify({"detail": "Only .csv and .pdf files are supported"}), 400
 
     tmp_dir = Path(tempfile.mkdtemp())
     tmp_path = tmp_dir / file.filename
     try:
-        with open(tmp_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-
+        file.save(str(tmp_path))
         result = agent.train_language(language, str(tmp_path))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if not result["success"]:
-        raise HTTPException(400, result["message"])
+        return jsonify({"detail": result["message"]}), 400
 
-    return result
+    return jsonify(result)
 
 
-@app.delete("/languages/{language}")
-def delete_language(language: str):
+@app.delete("/languages/<language>")
+def delete_language(language):
     deleted = agent.delete_language(language)
     if not deleted:
-        raise HTTPException(404, "Language not found / not trained yet")
-    return {"success": True, "message": f"Deleted training data for '{language}'"}
+        return jsonify({"detail": "Language not found / not trained yet"}), 404
+    return jsonify({"success": True, "message": f"Deleted training data for '{language}'"})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000, debug=True)
